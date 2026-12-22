@@ -85,8 +85,10 @@ function Test-SafeDir([string]$p) {
 $why = Test-SafeDir $Dir
 if ($why) { Say ("[입력] -Dir: " + $why); exit 3 }
 $Dir = $Dir.TrimEnd('\')
-if (-not $Repo) { Say "[입력] -Repo에 앱 저장소 주소를 넣어 주세요(예: -Repo https://github.com/<계정>/<저장소>.git)"; exit 3 }
-if ($Repo -notmatch '^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$' -or $Repo -match '/\.+(\.git)?$') {
+# -Repo를 주지 않으면 [3/4]에서 토큰이 읽을 수 있는 비공개 저장소(정확히 하나여야 함)를 GitHub에 물어 정한다
+$RepoPat = '^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$'
+if (-not $Repo -and $NoToken) { Say "[입력] -NoToken을 쓰려면 -Repo에 앱 저장소 주소를 넣어 주세요"; exit 3 }
+if ($Repo -and $Repo -notmatch '^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$' -or $Repo -match '/\.+(\.git)?$') {
     Say "[입력] -Repo는 https://github.com/<계정>/<저장소>(.git) 모양이어야 해요(계정·토큰을 주소에 넣지 마세요)"; exit 3
 }
 if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$' -or $Branch -match '\.\.|//|/$|\.lock$|\.$') {
@@ -199,7 +201,7 @@ if ($DryRun) {
     $script:StepStart = Get-Date
     if (Test-Path -LiteralPath (Join-Path $Dir ".git")) { Step-End 3 "앱 받기" "-" ("시험 실행: {0}에서 {1} 받아 빨리 감기" -f $Dir, $Branch) }
     elseif ((Test-Path -LiteralPath $Dir) -and @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count) { Step-End 3 "앱 받기" "⚠" "시험 실행: 폴더가 비어 있지 않아 실제로는 멈춰요" }
-    else { Step-End 3 "앱 받기" "-" ("시험 실행: git clone --branch {0} {1} {2} (토큰은 숨긴 입력)" -f $Branch, $Repo, $Dir) }
+    else { Step-End 3 "앱 받기" "-" ("시험 실행: git clone --branch {0} {1} {2} (토큰은 숨긴 입력)" -f $Branch, $(if ($Repo) { $Repo } else { "<토큰이 가리키는 앱 저장소>" }), $Dir) }
     $script:StepStart = Get-Date
     Step-End 4 "설치.bat" "-" ("시험 실행: {0}\설치.bat" -f $Dir)
     if ($verdict -eq 1) { Finish 1 } else { Finish 0 }
@@ -276,19 +278,40 @@ function Git-Out([string[]]$a) {
     return @{ code = $LASTEXITCODE; out = (("" + ($o -join "`n")).Trim()) }
 }
 $script:AuthHeader = $null
+$script:RepoUrl = $Repo
+function Find-Repo([string]$tok) {
+    # 토큰이 읽을 수 있는 비공개 저장소가 정확히 하나일 때만 그 주소를 쓴다(애매하면 막는다). 토큰은 이 요청의 머리글로만 간다
+    try {
+        $resp = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/user/repos?visibility=private&per_page=100" -Headers @{ Authorization = ("Bearer " + $tok); Accept = "application/vnd.github+json" } -UserAgent $UA -TimeoutSec 30)
+        $list = @($resp | ForEach-Object { $_ })   # PS 5.1은 배열 답을 한 덩어리로 주므로 변수에 담아 풀어 센다
+    } catch {
+        Say "  설치 열쇠로 받을 앱을 확인하지 못했어요(열쇠가 틀렸거나 기한이 지났거나, 인터넷이 막혔어요)"
+        return ""
+    }
+    $list = @($list | Where-Object { $_ -and $_.private -eq $true })
+    if ($list.Count -ne 1) {
+        Say ("  설치 열쇠가 앱 하나만 가리켜야 하는데 {0}개를 가리켜요. 앱 저장소 하나만 읽게 만든 열쇠인지 확인해 주세요" -f $list.Count)
+        return ""
+    }
+    $u = ("" + $list[0].clone_url) -replace '\.git$', ''
+    if ($u -notmatch $RepoPat) { Say "  설치 열쇠가 가리키는 주소 모양이 올바르지 않아요"; return "" }
+    return $u
+}
 function Get-Auth {
     if ($NoToken) { return }
     $plain = $null
     if ($TokenFile) {
         $plain = ("" + (Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue)).Trim()
     } else {
-        Say "  앱 저장소는 비공개예요. 읽기 전용 토큰을 붙여 넣고 Enter를 눌러 주세요(화면에 보이지 않아요)."
+        Say "  설치 열쇠(읽기 전용 토큰)를 붙여 넣고 Enter를 눌러 주세요."
+        Say "  붙여 넣기는 마우스 오른쪽 단추예요. 글자가 화면에 보이지 않는 것이 정상이에요."
         $sec = Read-Host -AsSecureString "  토큰"
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
         try { $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr); $sec.Dispose() }
     }
     if (-not $plain) { Say "  토큰 없이 해 볼게요"; return }
     if ($plain -notmatch '^[A-Za-z0-9_]{20,255}$') { $plain = $null; Say "  토큰 모양이 아니에요(영문·숫자·_만) — 토큰 없이 해 볼게요"; return }
+    if (-not $script:RepoUrl) { $script:RepoUrl = Find-Repo $plain }
     $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:" + $plain))
     $script:AuthHeader = "AUTHORIZATION: basic " + $b64
     $plain = $null; $b64 = $null
@@ -350,7 +373,7 @@ $installBat = Join-Path $Dir "설치.bat"
 if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     # 다시 돌리는 경우: 같은 저장소·같은 판·고친 파일 없음·앱 꺼짐일 때만 빨리 감기
     $r = Git-Out @("-C", $Dir, "remote", "get-url", "origin")
-    if ($r.code -ne 0 -or (Norm-Url $r.out) -ne (Norm-Url $Repo)) { Stop-With 5 3 "앱 받기" "이 폴더는 다른 저장소예요. 다른 폴더(-Dir)를 주세요" }
+    if ($r.code -ne 0 -or ($Repo -and (Norm-Url $r.out) -ne (Norm-Url $Repo)) -or ((Norm-Url $r.out) -notmatch '^https://github\.com/[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$')) { Stop-With 5 3 "앱 받기" "이 폴더는 다른 저장소예요. 다른 폴더(-Dir)를 주세요" }
     $b = Git-Out @("-C", $Dir, "rev-parse", "--abbrev-ref", "HEAD")
     if ($b.out -ne $Branch) { Stop-With 5 3 "앱 받기" ("이 폴더는 다른 판({0})이에요. 판 바꾸기는 '되돌리기.bat'·운영 도구로 해 주세요" -f $b.out) }
     $s = Git-Out @("-C", $Dir, "status", "--porcelain", "--untracked-files=no")
@@ -372,6 +395,7 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     $listen = $false
     try { $listen = [bool](@([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $ports -contains $_.Port }).Count) } catch { }
     if ($listen) { Stop-With 5 3 "앱 받기" ("앱이 켜져 있어요(앱 자리 {0}). 중지.bat으로 끈 뒤 다시 실행해 주세요" -f ($ports -join "·")) }
+    $script:RepoUrl = $r.out   # 다시 돌릴 때는 이미 받아 둔 주소를 그대로 쓴다
     Get-Auth
     $rc = Git-Net @("-C", $Dir, "fetch", "--no-tags", "origin", $Branch)
     Clear-Auth
@@ -385,9 +409,10 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
         Stop-With 5 3 "앱 받기" "이 폴더에 다른 파일이 있어 받지 않았어요. 빈 폴더나 새 폴더 이름(-Dir)을 주세요"
     }
     Get-Auth
-    $rc = Git-Net @("clone", "--branch", $Branch, "--", $Repo, $Dir)
+    if (-not $script:RepoUrl) { Clear-Auth; Stop-With 5 3 "앱 받기" "받을 앱을 정하지 못했어요. 설치 열쇠를 확인한 뒤 다시 실행해 주세요" }
+    $rc = Git-Net @("clone", "--branch", $Branch, "--", $script:RepoUrl, $Dir)
     Clear-Auth
-    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "토큰이 맞는지·이 저장소 읽기 권한이 있는지·인터넷을 확인해 주세요")) }
+    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "설치 열쇠가 맞는지·기한이 남았는지·인터넷을 확인해 주세요")) }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")
     Step-End 3 "앱 받기" "✓" ("받았어요({0})" -f $h.out)
 }
