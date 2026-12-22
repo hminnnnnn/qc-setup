@@ -1,0 +1,2 @@
+# PowerShell 5.1용 스크립트: UTF-8(BOM) + CRLF 바이트 그대로 둔다(줄바꿈·BOM을 바꾸지 않는다)
+*.ps1 -text
