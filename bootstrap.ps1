@@ -5,8 +5,10 @@
   - 비공개 저장소 토큰은 숨긴 입력(Read-Host -AsSecureString) 또는 -TokenFile로만 받는다.
     git에는 환경 변수 설정(GIT_CONFIG_COUNT/KEY/VALUE, git 2.31+)으로 그 실행에만 머리글을 넘긴다 —
     명령줄·.git/config·원격 주소·자격 증명 관리자·화면·결과 파일에 남지 않는다. 쓰고 나면 지운다.
-  - 내려받은 Git 설치 파일은 GitHub가 알려 준 sha256·크기·Authenticode 서명(유효 + 서명자 Johannes Schindelin)을
-    모두 확인해야 실행한다. 하나라도 애매하면 실행하지 않고 공식 주소를 보이고 멈춘다.
+  - 내려받은 Git 설치 파일은 GitHub가 알려 준 sha256·크기(200 MB 넘으면 받지 않음)·Authenticode 서명(유효 + 서명자
+    Johannes Schindelin)을 모두 확인해야 실행한다. 하나라도 애매하면 실행하지 않고 공식 주소를 보이고 멈춘다.
+  - 점검 파일(diagnose.ps1)은 이 파일과 같은 폴더에 있어야 한다(없으면 멈춘다 — 다른 곳에서 받아 돌리지 않는다).
+  - git 네트워크 명령은 Windows 인증서 저장소(schannel)와 Windows 프록시 설정을 쓴다(회사 보안 장비·프록시).
   - -DryRun: 점검만 하고 나머지는 할 일을 보여 주기만 한다(CI용).
   종료 코드: 0 끝남 / 1 점검이 'AI 없이만'(DryRun) / 2 점검에서 막힘 / 3 입력값이 잘못됨 / 4 Git 문제 / 5 앱 받기 문제 / 6 설치.bat 실패
   저장 형식: UTF-8(BOM) + CRLF.
@@ -18,7 +20,6 @@ param(
     [string]$Dir = "C:\QC",
     [string]$TokenFile = "",
     [switch]$NoToken,
-    [string]$DiagnoseUrl = "",
     [string]$OutDir = "",
     [switch]$SkipDiagnose,
     [switch]$AllowAdmin,
@@ -36,6 +37,7 @@ $GitPublisher = "Johannes Schindelin"   # Git for Windows 설치 파일 서명�
 $GitApi = "https://api.github.com/repos/git-for-windows/git/releases/latest"
 $GitDlPrefix = "https://github.com/git-for-windows/git/releases/download/"
 $GitManualUrl = "https://git-scm.com/downloads/win"
+$GitMaxBytes = [int64]200MB   # Git 설치 파일 크기 상한(지금 판은 약 70 MB)
 $T0 = Get-Date
 $Steps = New-Object System.Collections.ArrayList
 
@@ -90,9 +92,6 @@ if ($Repo -notmatch '^https://github\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0
 if ($Branch -notmatch '^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$' -or $Branch -match '\.\.|//|/$|\.lock$|\.$') {
     Say "[입력] -Branch 이름이 올바르지 않아요"; exit 3
 }
-if ($DiagnoseUrl -and $DiagnoseUrl -notmatch '^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~%/+-]*diagnose\.ps1(\?[A-Za-z0-9=&._-]*)?$') {
-    Say "[입력] -DiagnoseUrl은 https 주소이고 diagnose.ps1로 끝나야 해요"; exit 3
-}
 if ($TokenFile -and -not (Test-Path -LiteralPath $TokenFile -PathType Leaf)) { Say "[입력] -TokenFile 파일이 없어요"; exit 3 }
 # 관리자 권한 창에서 받으면 폴더 주인이 관리자 그룹으로 남아, 나중에 보통 창의 git(새 판 받기·개선 봇·정기 작업)이 그 폴더를 거부할 수 있다 → 막는다
 $isAdmin = $false
@@ -123,6 +122,45 @@ function Git-Version([string]$g) {
     return $null
 }
 function Git-Ok($ver) { return ($ver -and (($ver[0] -gt 2) -or ($ver[0] -eq 2 -and $ver[1] -ge 40))) }
+function Save-Capped([string]$u, [string]$path, [int64]$max) {
+    # 받는 동안 크기를 세어 상한을 넘으면 바로 멈춘다(Invoke-WebRequest는 끝까지 받는다)
+    $req = [System.Net.HttpWebRequest]::Create($u)
+    $req.UserAgent = $UA; $req.AllowAutoRedirect = $true; $req.Timeout = 60000; $req.ReadWriteTimeout = 300000
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $resp = $req.GetResponse()
+    try {
+        if ($resp.ContentLength -gt $max) { throw "받을 파일이 예상보다 커요" }
+        $in = $resp.GetResponseStream()
+        $out = [IO.File]::Create($path)
+        try {
+            $buf = New-Object byte[] 1048576
+            $total = [int64]0
+            while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                $total += $n
+                if ($total -gt $max) { throw "받은 파일이 예상보다 커요" }
+                if ($sw.Elapsed.TotalSeconds -gt 900) { throw "내려받기가 15분 안에 끝나지 않았어요" }
+                $out.Write($buf, 0, $n)
+            }
+        } finally { $out.Dispose(); $in.Dispose() }
+    } finally { $resp.Close() }
+}
+function Get-DnValue([string]$subject, [string]$key) {
+    # 인증서 주체('CN=…, O="A, B"')에서 key 값 하나. 없거나 둘 이상이거나 읽을 수 없으면 '' (qcops.py _signer_cn과 같은 규칙)
+    $t = ("" + $subject).Trim(); $pos = 0; $vals = @()
+    $rx = New-Object regex '\G\s*([^=,"]+)=("(?:[^"]|"")*"|[^,"]*)\s*(?:,|$)'
+    while ($pos -lt $t.Length) {
+        $m = $rx.Match($t, $pos)
+        if (-not $m.Success -or $m.Index -ne $pos -or $m.Length -eq 0) { return "" }
+        if ($m.Groups[1].Value.Trim().ToUpperInvariant() -eq $key) {
+            $v = $m.Groups[2].Value.Trim()
+            if ($v.StartsWith('"')) { $v = $v.Substring(1, $v.Length - 2).Replace('""', '"') }
+            $vals += , $v.Trim()
+        }
+        $pos = $m.Index + $m.Length
+    }
+    if ($vals.Count -eq 1) { return $vals[0] }
+    return ""
+}
 function Add-GitToPath {
     $d = Join-Path $pf "Git\cmd"
     if ((Test-Path -LiteralPath $d) -and (($env:Path -split ';') -notcontains $d)) { $env:Path = $d + ";" + $env:Path }
@@ -131,28 +169,21 @@ function Add-GitToPath {
 # ---------------------------------------------------------------- [1/4] 점검
 Step-Head 1 "이 PC 점검" "설치에 필요한 것이 있는지 읽기만 해요(아무것도 바꾸지 않아요)." "1분 안쪽 걸려요."
 $verdict = -1
+$script:DiagJson = $null
 if ($SkipDiagnose) {
     Step-End 1 "이 PC 점검" "-" "건너뜀(-SkipDiagnose)"
 } else {
-    $diag = $null; $diagTmp = $null
+    $diag = $null
     if ($PSScriptRoot) { $cand = Join-Path $PSScriptRoot "diagnose.ps1"; if (Test-Path -LiteralPath $cand -PathType Leaf) { $diag = $cand } }
-    if (-not $diag -and $DiagnoseUrl) {
-        try {
-            $diagTmp = Join-Path ([IO.Path]::GetTempPath()) ("qcsetup-" + [guid]::NewGuid().ToString("N"))
-            [void](New-Item -ItemType Directory -Path $diagTmp -ErrorAction Stop)
-            $diag = Join-Path $diagTmp "diagnose.ps1"
-            Invoke-WebRequest -UseBasicParsing -Uri $DiagnoseUrl -UserAgent $UA -OutFile $diag -TimeoutSec 60 -ErrorAction Stop
-        } catch { $diag = $null }
-    }
     if (-not $diag) {
-        Stop-With 2 1 "이 PC 점검" "점검 파일(diagnose.ps1)을 찾지 못했어요. 이 파일과 같은 폴더에 두거나 -DiagnoseUrl을 주세요(점검 없이 하려면 -SkipDiagnose)"
+        Stop-With 2 1 "이 PC 점검" "점검 파일(diagnose.ps1)을 찾지 못했어요. 안내받은 한 줄 명령을 처음부터 다시 실행해 두 파일을 같은 폴더에 받아 주세요"
     }
     $ps = Join-Path $PSHOME "powershell.exe"
     $dArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $diag, "-Dir", $Dir)
     if ($OutDir) { $dArgs += @("-OutDir", $OutDir) }
     & $ps @dArgs
     $verdict = $LASTEXITCODE
-    if ($diagTmp) { Remove-Item -LiteralPath $diagTmp -Recurse -Force -ErrorAction SilentlyContinue }
+    $script:DiagJson = Join-Path $(if ($OutDir) { $OutDir } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "QCSetup" } else { Join-Path ([IO.Path]::GetTempPath()) "QCSetup" }) "diagnose.json"
     if ($verdict -eq 2) { Stop-With 2 1 "이 PC 점검" "먼저 해결할 것이 있어요 — 위 '막힘' 목록을 해결한 뒤 다시 실행해 주세요" }
     elseif ($verdict -eq 1) { Step-End 1 "이 PC 점검" "⚠" "AI 없이만 설치할 수 있어요(AI 주소가 막힘). 계속해요" }
     elseif ($verdict -eq 0) { Step-End 1 "이 PC 점검" "✓" "설치할 수 있어요" }
@@ -204,20 +235,20 @@ if (Git-Ok $gver) {
             $dig = ""; if ($a.PSObject.Properties.Name -contains "digest") { $dig = "" + $a.digest }
             if ($dig -notmatch '^sha256:([0-9a-fA-F]{64})$') { throw "GitHub가 파일 지문(sha256)을 알려 주지 않았어요" }
             $want = $Matches[1].ToUpper()
+            $size = [int64]0; try { $size = [int64]$a.size } catch { $size = 0 }
+            if ($size -le 0 -or $size -gt $GitMaxBytes) { throw ("GitHub가 알려 준 파일 크기가 이상해요({0} 바이트, 상한 200 MB)" -f $size) }
             $tmp = Join-Path ([IO.Path]::GetTempPath()) ("qcsetup-git-" + [guid]::NewGuid().ToString("N"))
             [void](New-Item -ItemType Directory -Path $tmp -ErrorAction Stop)
             $exe = Join-Path $tmp $a.name
             Say ("  공식 설치 파일을 받아요: {0}" -f $url)
-            Invoke-WebRequest -UseBasicParsing -Uri $url -UserAgent $UA -OutFile $exe -TimeoutSec 900 -ErrorAction Stop
-            if ((Get-Item -LiteralPath $exe).Length -ne [int64]$a.size) { throw "받은 파일 크기가 달라요" }
+            Save-Capped $url $exe $size
+            if ((Get-Item -LiteralPath $exe).Length -ne $size) { throw "받은 파일 크기가 달라요" }
             if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToUpper() -ne $want) { throw "받은 파일 지문(sha256)이 달라요" }
             $sig = Get-AuthenticodeSignature -LiteralPath $exe
             if ("" + $sig.Status -ne "Valid" -or -not $sig.SignerCertificate) { throw ("서명이 유효하지 않아요({0})" -f $sig.Status) }
             $subj = $sig.SignerCertificate.Subject
-            $cn = ""; $o = ""
-            if ($subj -match '(?:^|,\s*)CN=([^,]+)') { $cn = $Matches[1].Trim('"', ' ') }
-            if ($subj -match '(?:^|,\s*)O=([^,]+)') { $o = $Matches[1].Trim('"', ' ') }
-            if ($cn -ne $GitPublisher -or $o -ne $GitPublisher) { throw ("서명자가 예상과 달라요({0})" -f $subj) }
+            $cn = Get-DnValue $subj "CN"; $o = Get-DnValue $subj "O"
+            if (-not $cn -or $cn -cne $GitPublisher -or $o -cne $GitPublisher) { throw ("서명자가 예상과 달라요({0})" -f $subj) }
             Say ("  확인했어요: 크기·sha256·서명(서명자 {0})" -f $GitPublisher)
             Say "  Git 설치 화면이 잠깐 보여요. '이 앱이 디바이스를 변경하도록 허용'이 뜨면 '예'를 눌러 주세요"
             $p = Start-Process -FilePath $exe -ArgumentList @("/SILENT", "/NORESTART", "/NOCANCEL", "/SP-", "/CLOSEAPPLICATIONS") -Wait -PassThru
@@ -271,9 +302,23 @@ function Git-Net([string[]]$a) {
         $env:GIT_CONFIG_KEY_0 = "http.https://github.com/.extraheader"
         $env:GIT_CONFIG_VALUE_0 = $script:AuthHeader
     }
+    $net = @("-c", "http.sslBackend=schannel")   # Windows 인증서 저장소(회사 보안 장비 인증서도)
     try {
-        & $git -c credential.helper= -c core.askPass= @a | Out-Host
-        return $LASTEXITCODE
+        $px = [System.Net.WebRequest]::GetSystemWebProxy().GetProxy((New-Object Uri "https://github.com/"))
+        if ($px -and $px.Host -ne "github.com" -and $px.Scheme -eq "http" -and -not $px.UserInfo -and -not $env:HTTPS_PROXY -and -not $env:ALL_PROXY) { $net += @("-c", ("http.proxy=http://{0}:{1}" -f $px.Host, $px.Port)) }
+    } catch { }
+    $isNet = ($a -contains "clone") -or ($a -contains "fetch")
+    if (-not $isNet) { $net = @() }   # merge 같은 로컬 명령에는 네트워크 설정을 붙이지 않는다
+    try {
+        & $git -c credential.helper= -c core.askPass= @net @a | Out-Host
+        $rc1 = $LASTEXITCODE
+        if ($rc1 -ne 0 -and $isNet) {
+            # Windows 인증서 저장소·프록시 설정으로 안 되면 git 기본 설정으로 한 번 더(인증서 폐기 확인이 막힌 망, 로그인을 요구하는 프록시)
+            Say "  다른 연결 방법으로 한 번 더 해 볼게요…"
+            & $git -c credential.helper= -c core.askPass= @a | Out-Host
+            return $LASTEXITCODE
+        }
+        return $rc1
     } finally {
         foreach ($n in @("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE")) {
             Remove-Item -LiteralPath ("Env:\" + $n) -ErrorAction SilentlyContinue
@@ -281,6 +326,24 @@ function Git-Net([string[]]$a) {
     }
 }
 function Clear-Auth { $script:AuthHeader = $null; [GC]::Collect() }
+function Net-Hint([string]$plain) {
+    # 받기가 실패했을 때: 점검 결과(diagnose.json)에 프록시·공용이 아닌 인증서가 보이면 그 이유를, 아니면 plain(토큰·인터넷)
+    $proxy = $false; $tls = $false
+    try {
+        if ($script:DiagJson -and (Test-Path -LiteralPath $script:DiagJson -PathType Leaf) -and (Get-Item -LiteralPath $script:DiagJson).LastWriteTime -ge $T0) {
+            $j = Get-Content -LiteralPath $script:DiagJson -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($c in @($j.checks)) {
+                if ($c.id -eq "proxy" -and ($c.data.system -or $c.data.pac -or $c.data.env)) { $proxy = $true }
+                if ($c.id -eq "tls" -and $c.data.public_root -eq $false) { $tls = $true }
+            }
+        }
+    } catch { }
+    if ($tls -or $proxy) {
+        $why = if ($tls) { "이 PC는 회사 보안 장비가 인터넷 연결을 검사하는 것 같아요" } else { "이 PC는 회사 프록시를 거쳐 인터넷에 나가요" }
+        return ("{0}. 회사 IT 담당자에게 github.com 접속(앱 받기)을 허용해 달라고 부탁한 뒤 다시 실행해 주세요(토큰이 맞는지도 확인해 주세요)" -f $why)
+    }
+    return $plain
+}
 function Norm-Url([string]$u) { return ($u.Trim().TrimEnd('/') -replace '\.git$', '').ToLowerInvariant() }
 
 $installBat = Join-Path $Dir "설치.bat"
@@ -292,14 +355,29 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     if ($b.out -ne $Branch) { Stop-With 5 3 "앱 받기" ("이 폴더는 다른 판({0})이에요. 판 바꾸기는 '되돌리기.bat'·운영 도구로 해 주세요" -f $b.out) }
     $s = Git-Out @("-C", $Dir, "status", "--porcelain", "--untracked-files=no")
     if ($s.code -ne 0 -or $s.out) { Stop-With 5 3 "앱 받기" "이 폴더에 고친 파일이 있어 덮어쓰지 않았어요. 담당자에게 알려 주세요" }
+    # 앱 자리: 운영 도구(qcops.py Paths.port)와 같은 순서 — QC_PORT(숫자) → data\ops\ops.json의 port(1~65535) → 8765. 8765도 함께 본다
+    $ports = @(8765)
+    $ep = "" + $env:QC_PORT
+    if ($ep -match '^\d{1,5}$') { $ports = @([int]$ep) + $ports }
+    else {
+        try {
+            $oj = Join-Path $Dir "data\ops\ops.json"
+            if (Test-Path -LiteralPath $oj -PathType Leaf) {
+                $cfgPort = (Get-Content -LiteralPath $oj -Raw -Encoding UTF8 | ConvertFrom-Json).port
+                if (($cfgPort -is [int] -or $cfgPort -is [long]) -and $cfgPort -ge 1 -and $cfgPort -le 65535) { $ports = @([int]$cfgPort) + $ports }
+            }
+        } catch { }
+    }
+    $ports = @($ports | Select-Object -Unique)
     $listen = $false
-    try { $listen = [bool](@([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -eq 8765 }).Count) } catch { }
-    if ($listen) { Stop-With 5 3 "앱 받기" "앱이 켜져 있어요. 중지.bat으로 끈 뒤 다시 실행해 주세요" }
+    try { $listen = [bool](@([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $ports -contains $_.Port }).Count) } catch { }
+    if ($listen) { Stop-With 5 3 "앱 받기" ("앱이 켜져 있어요(앱 자리 {0}). 중지.bat으로 끈 뒤 다시 실행해 주세요" -f ($ports -join "·")) }
     Get-Auth
     $rc = Git-Net @("-C", $Dir, "fetch", "--no-tags", "origin", $Branch)
-    if ($rc -eq 0) { $rc = Git-Net @("-C", $Dir, "merge", "--ff-only", "FETCH_HEAD") }
     Clear-Auth
-    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" "새 내용을 받지 못했어요(토큰·인터넷을 확인하거나, 이어 붙일 수 없는 변경이면 담당자에게 알려 주세요)" }
+    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("새 내용을 받지 못했어요 — " + (Net-Hint "토큰·인터넷을 확인해 주세요")) }
+    $rc = Git-Net @("-C", $Dir, "merge", "--ff-only", "FETCH_HEAD")
+    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" "받은 새 내용을 이어 붙이지 못했어요(이 폴더의 판이 달라졌어요). 담당자에게 알려 주세요" }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")
     Step-End 3 "앱 받기" "✓" ("이미 있던 앱을 최신으로 맞췄어요({0})" -f $h.out)
 } else {
@@ -309,7 +387,7 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     Get-Auth
     $rc = Git-Net @("clone", "--branch", $Branch, "--", $Repo, $Dir)
     Clear-Auth
-    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" "앱을 받지 못했어요(토큰이 맞는지·이 저장소 읽기 권한이 있는지·인터넷을 확인해 주세요)" }
+    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "토큰이 맞는지·이 저장소 읽기 권한이 있는지·인터넷을 확인해 주세요")) }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")
     Step-End 3 "앱 받기" "✓" ("받았어요({0})" -f $h.out)
 }
