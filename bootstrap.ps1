@@ -17,7 +17,7 @@
 [CmdletBinding()]
 param(
     [string]$Repo = "",
-    [string]$Branch = "win-local",
+    [string]$Branch = "release",
     [string]$Dir = "C:\QC",
     [string]$TokenFile = "",
     [switch]$NoToken,
@@ -220,7 +220,7 @@ if (Git-Ok $gver) {
     $wg = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($wg) {
         Say "  공식 설치 명령: winget install --id Git.Git -e --source winget"
-        & $wg.Source install --id Git.Git -e --source winget
+        & $wg.Source install --id Git.Git -e --source winget --accept-source-agreements --accept-package-agreements
         Add-GitToPath
         $git = Find-Git; if ($git) { $gver = Git-Version $git }
         $done = Git-Ok $gver
@@ -464,7 +464,7 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     }
     Get-Auth
     if (-not $script:RepoUrl) { Clear-Auth; Stop-With 5 3 "앱 받기" "받을 앱을 정하지 못했어요. 같은 글을 다시 붙여 넣어 휴대폰 승인부터 다시 해 주세요" }
-    $rc = Git-Net @("clone", "--branch", $Branch, "--", $script:RepoUrl, $Dir)
+    $rc = Git-Net @("clone", "--single-branch", "--no-tags", "--branch", $Branch, "--", $script:RepoUrl, $Dir)
     Clear-Auth
     if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "승인한 계정이 맞는지·인터넷을 확인한 뒤 같은 글을 다시 붙여 넣어 주세요")) }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")

@@ -176,14 +176,14 @@ else { Add-Check "claude" "tools" "needs-install" "Claude Code(AI 보조)" "없�
 
 $ndT = Find-Tool "node.exe" @("$pf\nodejs\node.exe")
 if ($ndT) { Add-Check "node" "tools" "ready" "Node.js" (Get-ToolVersion $ndT.path) $false @{ found = $true; where = $ndT.where } }
-else { Add-Check "node" "tools" "needs-install" "Node.js" "없어요 — 개선 봇이 화면을 고칠 때만 필요해요(앱을 쓰는 데는 필요 없어요). 설치.bat 1단계에서 설치할지 물어봐요" $false @{ found = $false } }
+else { Add-Check "node" "tools" "needs-install" "Node.js" "없어요 — 개선 봇이 화면을 고칠 때만 필요해요(앱을 쓰는 데는 필요 없어요). 설치.bat 1단계에서 설치해요" $false @{ found = $false } }
 
 $tsT = Find-Tool "tailscale.exe" @("$pf\Tailscale\tailscale.exe", "$pf86\Tailscale\tailscale.exe")
 if ($tsT) { Add-Check "tailscale" "tools" "ready" "Tailscale(다른 PC 접속)" "있어요" $false @{ found = $true; where = $tsT.where } }
 else { Add-Check "tailscale" "tools" "needs-install" "Tailscale(다른 PC 접속)" "없어요 — 설치.bat 1단계에서 설치해요(다른 PC에서 접속할 때 써요)" $false @{ found = $false } }
 
 $loT = Find-Tool "soffice.exe" @("$pf\LibreOffice\program\soffice.exe", "$pf86\LibreOffice\program\soffice.exe")
-Add-Check "libreoffice" "tools" "info" "LibreOffice" $(if ($loT) { "있어요" } else { "없어요 — 없어도 돼요(Word 보고서 쪽 수를 한 번 더 재는 데만 써요). 설치.bat 1단계에서 설치할지 물어봐요" }) $false @{ found = [bool]$loT }
+Add-Check "libreoffice" "tools" "info" "LibreOffice" $(if ($loT) { "있어요" } else { "없어요 — 없어도 돼요(Word 보고서 쪽 수를 한 번 더 재는 데만 써요)" }) $false @{ found = [bool]$loT }
 
 $wgT = Find-Tool "winget.exe" @("$env:LOCALAPPDATA\Microsoft\WindowsApps\winget.exe")
 Add-Check "winget" "tools" "info" "winget(앱 설치 관리자)" $(if ($wgT) { "있어요" } else { "없어요 — 괜찮아요. Git은 공식 설치 파일을 받아 서명을 확인한 뒤 설치해요" }) $false @{ found = [bool]$wgT }
