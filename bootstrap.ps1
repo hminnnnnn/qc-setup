@@ -325,8 +325,8 @@ function Get-DeviceToken {
     $wait = 5; try { $wait = [math]::Max(5, [int]$d.interval) } catch { }
     $limit = 900; try { $limit = [math]::Min(900, [math]::Max(60, [int]$d.expires_in)) } catch { }
     Say ""
-    Say "  설치 담당자의 휴대폰으로 승인해요. 이 PC에는 아이디도 비밀번호도 넣지 않아요."
-    Say "    1) 휴대폰에서 이 주소를 열어요:  github.com/login/device"
+    Say "  설치 담당자의 노트북이나 휴대폰 브라우저(GitHub에 로그인된 것)로 승인해요. 이 PC에는 아이디도 비밀번호도 넣지 않아요."
+    Say "    1) 그 브라우저에서 이 주소를 열어요:  github.com/login/device"
     Say "    2) 아래 코드를 넣고 초록색 단추(Continue → Authorize)를 눌러요"
     Say ""
     Say ("          " + $uc)
@@ -341,7 +341,7 @@ function Get-DeviceToken {
         $e = ""; if ($r -and $r.PSObject.Properties["error"]) { $e = "" + $r.error }
         if ($e -eq "authorization_pending") { continue }
         if ($e -eq "slow_down") { $wait += 5; continue }
-        if ($e -eq "access_denied") { Say "  휴대폰에서 취소했어요"; return $null }
+        if ($e -eq "access_denied") { Say "  승인 화면에서 취소했어요"; return $null }
         if ($e -eq "expired_token") { break }
         Say "  승인을 확인하지 못했어요"; return $null
     }
@@ -463,7 +463,7 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
         Stop-With 5 3 "앱 받기" "이 폴더에 다른 파일이 있어 받지 않았어요. 빈 폴더나 새 폴더 이름(-Dir)을 주세요"
     }
     Get-Auth
-    if (-not $script:RepoUrl) { Clear-Auth; Stop-With 5 3 "앱 받기" "받을 앱을 정하지 못했어요. 같은 글을 다시 붙여 넣어 휴대폰 승인부터 다시 해 주세요" }
+    if (-not $script:RepoUrl) { Clear-Auth; Stop-With 5 3 "앱 받기" "받을 앱을 정하지 못했어요. 같은 글을 다시 붙여 넣어 승인부터 다시 해 주세요" }
     $rc = Git-Net @("clone", "--single-branch", "--no-tags", "--branch", $Branch, "--", $script:RepoUrl, $Dir)
     Clear-Auth
     if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "승인한 계정이 맞는지·인터넷을 확인한 뒤 같은 글을 다시 붙여 넣어 주세요")) }
