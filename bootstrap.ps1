@@ -2,7 +2,8 @@
   QC 앱 한 번에 설치(인터넷 연결 필요)
   [1/4] 이 PC 점검(diagnose.ps1, 읽기만) → [2/4] Git → [3/4] 앱 받기(git clone, 다시 돌리면 fetch + 빨리 감기만) → [4/4] 설치.bat
   - Windows PowerShell 5.1에서 돌아요. PS7 전용 문법을 쓰지 않는다.
-  - 비공개 저장소 토큰은 숨긴 입력(Read-Host -AsSecureString) 또는 -TokenFile로만 받는다.
+  - 앱 받기 권한은 휴대폰 승인(GitHub 기기 승인: 화면의 코드를 설치 담당자 휴대폰에서 넣고 승인)으로 받는다. 이 PC에는
+    아이디·비밀번호·열쇠를 넣지 않는다. 예비 길: -PasteKey(숨긴 입력으로 읽기 전용 토큰 붙여 넣기)·-TokenFile.
     git에는 환경 변수 설정(GIT_CONFIG_COUNT/KEY/VALUE, git 2.31+)으로 그 실행에만 머리글을 넘긴다 —
     명령줄·.git/config·원격 주소·자격 증명 관리자·화면·결과 파일에 남지 않는다. 쓰고 나면 지운다.
   - 내려받은 Git 설치 파일은 GitHub가 알려 준 sha256·크기(200 MB 넘으면 받지 않음)·Authenticode 서명(유효 + 서명자
@@ -20,6 +21,7 @@ param(
     [string]$Dir = "C:\QC",
     [string]$TokenFile = "",
     [switch]$NoToken,
+    [switch]$PasteKey,
     [string]$OutDir = "",
     [switch]$SkipDiagnose,
     [switch]$AllowAdmin,
@@ -37,6 +39,7 @@ $GitPublisher = "Johannes Schindelin"   # Git for Windows 설치 파일 서명�
 $GitApi = "https://api.github.com/repos/git-for-windows/git/releases/latest"
 $GitDlPrefix = "https://github.com/git-for-windows/git/releases/download/"
 $GitManualUrl = "https://git-scm.com/downloads/win"
+$ClientId = "Iv23liIQf7X07aZSMCus"   # 휴대폰 승인(GitHub 기기 승인)용 공개 식별자. 비밀이 아니다 — 이 앱은 앱 저장소 하나의 읽기 권한만 가진다
 $GitMaxBytes = [int64]200MB   # Git 설치 파일 크기 상한(지금 판은 약 70 MB)
 $T0 = Get-Date
 $Steps = New-Object System.Collections.ArrayList
@@ -201,7 +204,7 @@ if ($DryRun) {
     $script:StepStart = Get-Date
     if (Test-Path -LiteralPath (Join-Path $Dir ".git")) { Step-End 3 "앱 받기" "-" ("시험 실행: {0}에서 {1} 받아 빨리 감기" -f $Dir, $Branch) }
     elseif ((Test-Path -LiteralPath $Dir) -and @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count) { Step-End 3 "앱 받기" "⚠" "시험 실행: 폴더가 비어 있지 않아 실제로는 멈춰요" }
-    else { Step-End 3 "앱 받기" "-" ("시험 실행: git clone --branch {0} {1} {2} (토큰은 숨긴 입력)" -f $Branch, $(if ($Repo) { $Repo } else { "<토큰이 가리키는 앱 저장소>" }), $Dir) }
+    else { Step-End 3 "앱 받기" "-" ("시험 실행: git clone --branch {0} {1} {2} (권한은 휴대폰 승인)" -f $Branch, $(if ($Repo) { $Repo } else { "<휴대폰으로 승인한 앱 저장소>" }), $Dir) }
     $script:StepStart = Get-Date
     Step-End 4 "설치.bat" "-" ("시험 실행: {0}\설치.bat" -f $Dir)
     if ($verdict -eq 1) { Finish 1 } else { Finish 0 }
@@ -282,26 +285,77 @@ $script:RepoUrl = $Repo
 function Find-Repo([string]$tok) {
     # 토큰이 읽을 수 있는 비공개 저장소가 정확히 하나일 때만 그 주소를 쓴다(애매하면 막는다). 토큰은 이 요청의 머리글로만 간다
     try {
-        $resp = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/user/repos?visibility=private&per_page=100" -Headers @{ Authorization = ("Bearer " + $tok); Accept = "application/vnd.github+json" } -UserAgent $UA -TimeoutSec 30)
-        $list = @($resp | ForEach-Object { $_ })   # PS 5.1은 배열 답을 한 덩어리로 주므로 변수에 담아 풀어 센다
+        $hd = @{ Authorization = ("Bearer " + $tok); Accept = "application/vnd.github+json" }
+        if ($tok -like "ghu_*") {
+            # 휴대폰 승인으로 받은 권한: 이 앱이 연결된 저장소만 보인다
+            $ins = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/user/installations?per_page=100" -Headers $hd -UserAgent $UA -TimeoutSec 30)
+            $list = @()
+            foreach ($i in @($ins.installations | ForEach-Object { $_ })) {
+                if (("" + $i.id) -notmatch '^\d{1,15}$') { continue }
+                $rr = (Invoke-RestMethod -UseBasicParsing -Uri ("https://api.github.com/user/installations/{0}/repositories?per_page=100" -f $i.id) -Headers $hd -UserAgent $UA -TimeoutSec 30)
+                $list += @($rr.repositories | ForEach-Object { $_ })
+            }
+        } else {
+            $resp = (Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/user/repos?visibility=private&per_page=100" -Headers $hd -UserAgent $UA -TimeoutSec 30)
+            $list = @($resp | ForEach-Object { $_ })   # PS 5.1은 배열 답을 한 덩어리로 주므로 변수에 담아 풀어 센다
+        }
     } catch {
-        Say "  설치 열쇠로 받을 앱을 확인하지 못했어요(열쇠가 틀렸거나 기한이 지났거나, 인터넷이 막혔어요)"
+        Say "  받을 앱을 확인하지 못했어요(승인한 계정에 앱 읽기 권한이 없거나, 열쇠가 틀렸거나, 인터넷이 막혔어요)"
         return ""
     }
     $list = @($list | Where-Object { $_ -and $_.private -eq $true })
     if ($list.Count -ne 1) {
-        Say ("  설치 열쇠가 앱 하나만 가리켜야 하는데 {0}개를 가리켜요. 앱 저장소 하나만 읽게 만든 열쇠인지 확인해 주세요" -f $list.Count)
+        Say ("  받을 앱이 하나여야 하는데 {0}개가 보여요. 승인한 계정이 맞는지(열쇠를 썼다면 앱 저장소 하나만 읽게 만든 열쇠인지) 확인해 주세요" -f $list.Count)
         return ""
     }
     $u = ("" + $list[0].clone_url) -replace '\.git$', ''
-    if ($u -notmatch $RepoPat) { Say "  설치 열쇠가 가리키는 주소 모양이 올바르지 않아요"; return "" }
+    if ($u -notmatch $RepoPat) { Say "  받을 앱의 주소 모양이 올바르지 않아요"; return "" }
     return $u
+}
+function Get-DeviceToken {
+    # GitHub 기기 승인: 이 PC에는 코드만 보이고, 승인은 설치 담당자 휴대폰에서 한다. 받은 권한은 이 실행의 메모리에만 있다
+    $d = $null
+    try { $d = Invoke-RestMethod -UseBasicParsing -Method Post -Uri "https://github.com/login/device/code" -Headers @{ Accept = "application/json" } -Body @{ client_id = $ClientId } -UserAgent $UA -TimeoutSec 30 } catch { }
+    $uc = ""; $vu = ""; $dc = ""
+    try { $uc = "" + $d.user_code; $vu = "" + $d.verification_uri; $dc = "" + $d.device_code } catch { }
+    if ($uc -notmatch '^[A-Z0-9]{4}-[A-Z0-9]{4}$' -or $vu -ne "https://github.com/login/device" -or $dc -notmatch '^[A-Za-z0-9_]{10,200}$') {
+        Say "  승인 코드를 받지 못했어요(인터넷이나 회사 보안 장비를 확인해 주세요)"
+        return $null
+    }
+    $wait = 5; try { $wait = [math]::Max(5, [int]$d.interval) } catch { }
+    $limit = 900; try { $limit = [math]::Min(900, [math]::Max(60, [int]$d.expires_in)) } catch { }
+    Say ""
+    Say "  설치 담당자의 휴대폰으로 승인해요. 이 PC에는 아이디도 비밀번호도 넣지 않아요."
+    Say "    1) 휴대폰에서 이 주소를 열어요:  github.com/login/device"
+    Say "    2) 아래 코드를 넣고 초록색 단추(Continue → Authorize)를 눌러요"
+    Say ""
+    Say ("          " + $uc)
+    Say ""
+    Say ("  승인하면 알아서 이어져요. 기다리는 중… ({0}분 안에 해 주세요)" -f [int]($limit / 60))
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $limit) {
+        Start-Sleep -Seconds $wait
+        $r = $null
+        try { $r = Invoke-RestMethod -UseBasicParsing -Method Post -Uri "https://github.com/login/oauth/access_token" -Headers @{ Accept = "application/json" } -Body @{ client_id = $ClientId; device_code = $dc; grant_type = "urn:ietf:params:oauth:grant-type:device_code" } -UserAgent $UA -TimeoutSec 30 } catch { continue }
+        if ($r -and $r.PSObject.Properties["access_token"] -and $r.access_token) { Say "  ✓ 승인을 확인했어요"; return ("" + $r.access_token) }
+        $e = ""; if ($r -and $r.PSObject.Properties["error"]) { $e = "" + $r.error }
+        if ($e -eq "authorization_pending") { continue }
+        if ($e -eq "slow_down") { $wait += 5; continue }
+        if ($e -eq "access_denied") { Say "  휴대폰에서 취소했어요"; return $null }
+        if ($e -eq "expired_token") { break }
+        Say "  승인을 확인하지 못했어요"; return $null
+    }
+    Say "  시간이 지나 코드가 끝났어요. 같은 글을 다시 붙여 넣어 새 코드를 받아 주세요"
+    return $null
 }
 function Get-Auth {
     if ($NoToken) { return }
     $plain = $null
     if ($TokenFile) {
         $plain = ("" + (Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue)).Trim()
+    } elseif (-not $PasteKey) {
+        $plain = Get-DeviceToken
+        if (-not $plain) { return }
     } else {
         Say "  설치 열쇠(읽기 전용 토큰)를 붙여 넣고 Enter를 눌러 주세요."
         Say "  붙여 넣기는 마우스 오른쪽 단추예요. 글자가 화면에 보이지 않는 것이 정상이에요."
@@ -399,7 +453,7 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     Get-Auth
     $rc = Git-Net @("-C", $Dir, "fetch", "--no-tags", "origin", $Branch)
     Clear-Auth
-    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("새 내용을 받지 못했어요 — " + (Net-Hint "토큰·인터넷을 확인해 주세요")) }
+    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("새 내용을 받지 못했어요 — " + (Net-Hint "승인한 계정이 맞는지·인터넷을 확인해 주세요")) }
     $rc = Git-Net @("-C", $Dir, "merge", "--ff-only", "FETCH_HEAD")
     if ($rc -ne 0) { Stop-With 5 3 "앱 받기" "받은 새 내용을 이어 붙이지 못했어요(이 폴더의 판이 달라졌어요). 담당자에게 알려 주세요" }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")
@@ -409,10 +463,10 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
         Stop-With 5 3 "앱 받기" "이 폴더에 다른 파일이 있어 받지 않았어요. 빈 폴더나 새 폴더 이름(-Dir)을 주세요"
     }
     Get-Auth
-    if (-not $script:RepoUrl) { Clear-Auth; Stop-With 5 3 "앱 받기" "받을 앱을 정하지 못했어요. 설치 열쇠를 확인한 뒤 다시 실행해 주세요" }
+    if (-not $script:RepoUrl) { Clear-Auth; Stop-With 5 3 "앱 받기" "받을 앱을 정하지 못했어요. 같은 글을 다시 붙여 넣어 휴대폰 승인부터 다시 해 주세요" }
     $rc = Git-Net @("clone", "--branch", $Branch, "--", $script:RepoUrl, $Dir)
     Clear-Auth
-    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "설치 열쇠가 맞는지·기한이 남았는지·인터넷을 확인해 주세요")) }
+    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "승인한 계정이 맞는지·인터넷을 확인한 뒤 같은 글을 다시 붙여 넣어 주세요")) }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")
     Step-End 3 "앱 받기" "✓" ("받았어요({0})" -f $h.out)
 }
