@@ -22,6 +22,7 @@ param(
     [string]$TokenFile = "",
     [switch]$NoToken,
     [switch]$PasteKey,
+    [switch]$NoData,
     [string]$OutDir = "",
     [switch]$SkipDiagnose,
     [switch]$AllowAdmin,
@@ -40,6 +41,8 @@ $GitApi = "https://api.github.com/repos/git-for-windows/git/releases/latest"
 $GitDlPrefix = "https://github.com/git-for-windows/git/releases/download/"
 $GitManualUrl = "https://git-scm.com/downloads/win"
 $ClientId = "Iv23liIQf7X07aZSMCus"   # 휴대폰 승인(GitHub 기기 승인)용 공개 식별자. 비밀이 아니다 — 이 앱은 앱 저장소 하나의 읽기 권한만 가진다
+$MoveTag = "qc-move-data"   # 옮겨 올 자료(예전 PC에서 내보낸 zip)를 올려 둔 릴리스 이름. 없으면 그냥 지나간다
+$MoveMaxBytes = [int64]2000MB
 $GitMaxBytes = [int64]200MB   # Git 설치 파일 크기 상한(지금 판은 약 70 MB)
 $T0 = Get-Date
 $Steps = New-Object System.Collections.ArrayList
@@ -206,6 +209,7 @@ if ($DryRun) {
     elseif ((Test-Path -LiteralPath $Dir) -and @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count) { Step-End 3 "앱 받기" "⚠" "시험 실행: 폴더가 비어 있지 않아 실제로는 멈춰요" }
     else { Step-End 3 "앱 받기" "-" ("시험 실행: git clone --branch {0} {1} {2} (권한은 휴대폰 승인)" -f $Branch, $(if ($Repo) { $Repo } else { "<휴대폰으로 승인한 앱 저장소>" }), $Dir) }
     $script:StepStart = Get-Date
+    if (-not $NoData) { Say ("  시험 실행: 앱 저장소에 옮겨 올 자료({0})가 올라와 있으면 {1}\qc-move-download.zip 으로 받아요" -f $MoveTag, $Dir) }
     Step-End 4 "설치.bat" "-" ("시험 실행: {0}\설치.bat" -f $Dir)
     if ($verdict -eq 1) { Finish 1 } else { Finish 0 }
 }
@@ -281,6 +285,7 @@ function Git-Out([string[]]$a) {
     return @{ code = $LASTEXITCODE; out = (("" + ($o -join "`n")).Trim()) }
 }
 $script:AuthHeader = $null
+$script:ApiAuth = $null
 $script:RepoUrl = $Repo
 function Find-Repo([string]$tok) {
     # 토큰이 읽을 수 있는 비공개 저장소가 정확히 하나일 때만 그 주소를 쓴다(애매하면 막는다). 토큰은 이 요청의 머리글로만 간다
@@ -368,6 +373,7 @@ function Get-Auth {
     if (-not $script:RepoUrl) { $script:RepoUrl = Find-Repo $plain }
     $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:" + $plain))
     $script:AuthHeader = "AUTHORIZATION: basic " + $b64
+    $script:ApiAuth = "Bearer " + $plain
     $plain = $null; $b64 = $null
 }
 function Git-Net([string[]]$a) {
@@ -403,6 +409,58 @@ function Git-Net([string[]]$a) {
     }
 }
 function Clear-Auth { $script:AuthHeader = $null; [GC]::Collect() }
+function Get-MoveData {
+    # 옮겨 올 자료: 앱 저장소의 릴리스($MoveTag)에 zip이 올라와 있으면 같은 승인 권한으로 받아 앱 폴더에 둔다(설치.bat 3단계가 검사하고 가져온다).
+    # 돌려줌: $true 이어 가도 됨(없음·이미 있음·받음) / $false 있는데 받지 못함(빈 자료로 설치되지 않게 멈춘다). 권한은 api.github.com에만 보낸다
+    $script:MoveFile = Join-Path $Dir "qc-move-download.zip"
+    Remove-Item -LiteralPath ($script:MoveFile + ".part") -Force -ErrorAction SilentlyContinue   # 받다 만 조각
+    if ($NoData -or -not $script:ApiAuth -or -not $script:RepoUrl) { return $true }
+    if (Test-Path -LiteralPath (Join-Path $Dir "data\ops\imported.json") -PathType Leaf) { return $true }   # 이미 가져왔거나 빈 자료로 시작하기로 함
+    if (@(Get-ChildItem -LiteralPath $Dir -Filter "qc-move*.zip" -File -ErrorAction SilentlyContinue).Count) { Say "  옮겨 올 자료 파일이 이미 앱 폴더에 있어 다시 받지 않아요"; return $true }
+    $m = [regex]::Match((Norm-Url $script:RepoUrl), '^https://github\.com/([a-z0-9][a-z0-9-]{0,38})/([a-z0-9._-]{1,100})$')
+    if (-not $m.Success) { return $true }
+    $api = "https://api.github.com/repos/{0}/{1}" -f $m.Groups[1].Value, $m.Groups[2].Value
+    $hd = @{ Authorization = $script:ApiAuth; Accept = "application/vnd.github+json" }
+    $rel = $null
+    try { $rel = Invoke-RestMethod -UseBasicParsing -Uri ("{0}/releases/tags/{1}" -f $api, $MoveTag) -Headers $hd -UserAgent $UA -TimeoutSec 30 -MaximumRedirection 0 -ErrorAction Stop }
+    catch {
+        $code = 0; try { $code = [int]$_.Exception.Response.StatusCode } catch { }
+        if ($code -eq 404) { Say "  옮겨 올 자료는 올라와 있지 않아요(바탕 화면에 자료 파일을 두었다면 그것을 써요)"; return $true }
+        Say "  옮겨 올 자료가 있는지 확인하지 못했어요(인터넷을 확인해 주세요)"; return $false
+    }
+    $as = @($rel.assets | ForEach-Object { $_ } | Where-Object { $_ -and ("" + $_.name) -match '^qc-move[A-Za-z0-9._-]{0,60}\.zip$' -and ("" + $_.state) -eq "uploaded" })
+    if ($as.Count -ne 1) { Say ("  옮겨 올 자료 자리는 있는데 쓸 파일이 하나가 아니에요({0}개 — 올리다 끊겼거나 이름이 달라요). 담당자에게 알려 주세요" -f $as.Count); return $false }
+    $a = $as[0]
+    $size = [int64]0; try { $size = [int64]$a.size } catch { }
+    if (("" + $a.id) -notmatch '^\d{1,18}$' -or $size -lt 1 -or $size -gt $MoveMaxBytes) { Say "  옮겨 올 자료 파일의 크기·번호가 올바르지 않아요"; return $false }
+    $want = ""; try { if (("" + $a.digest) -match '^sha256:([0-9a-fA-F]{64})$') { $want = $Matches[1].ToLowerInvariant() } } catch { }
+    Say ("  옮겨 올 자료를 받아요({0:N0} MB). 인터넷 속도에 따라 몇 분 걸려요…" -f ($size / 1MB))
+    $part = $script:MoveFile + ".part"
+    try {
+        # 1) 권한을 붙여 받을 주소만 얻고(자동으로 따라가지 않는다) 2) 그 주소(https)는 권한 없이 받는다
+        $req = [System.Net.HttpWebRequest]::Create(("{0}/releases/assets/{1}" -f $api, $a.id))
+        $req.UserAgent = $UA; $req.Accept = "application/octet-stream"; $req.AllowAutoRedirect = $false; $req.Timeout = 60000
+        $req.Headers["Authorization"] = $script:ApiAuth
+        $resp = $req.GetResponse()
+        try { $st = [int]$resp.StatusCode; $loc = "" + $resp.Headers["Location"] } finally { $resp.Close() }
+        if ($st -lt 300 -or $st -ge 400 -or $loc -notmatch '^https://[A-Za-z0-9.-]+/') { throw "받을 주소를 얻지 못했어요" }
+        Save-Capped $loc $part $size
+        if ((Get-Item -LiteralPath $part).Length -ne $size -or ($want -and (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant() -ne $want)) {
+            Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+            Say "  받은 자료 파일이 올린 파일과 달라요(받다가 깨졌어요). 다시 실행해 주세요"
+            return $false
+        }
+        Move-Item -LiteralPath $part -Destination $script:MoveFile -Force
+        Say ("  ✓ 옮겨 올 자료를 받았어요" + $(if ($want) { "(올린 파일과 같은지 확인함)" } else { "" }))
+        return $true
+    } catch {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        Say "  옮겨 올 자료를 받지 못했어요(인터넷이 끊겼거나 회사 보안 장비가 막았어요)"
+        return $false
+    }
+}
+$script:MoveFile = ""
+function Clear-ApiAuth { $script:ApiAuth = $null; [GC]::Collect() }
 function Net-Hint([string]$plain) {
     # 받기가 실패했을 때: 점검 결과(diagnose.json)에 프록시·공용이 아닌 인증서가 보이면 그 이유를, 아니면 plain(토큰·인터넷)
     $proxy = $false; $tls = $false
@@ -457,6 +515,8 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     $rc = Git-Net @("-C", $Dir, "merge", "--ff-only", "FETCH_HEAD")
     if ($rc -ne 0) { Stop-With 5 3 "앱 받기" "받은 새 내용을 이어 붙이지 못했어요(이 폴더의 판이 달라졌어요). 담당자에게 알려 주세요" }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")
+    $dataOk = Get-MoveData; Clear-ApiAuth
+    if (-not $dataOk) { Stop-With 5 3 "앱 받기" "앱은 최신으로 맞췄지만 옮겨 올 자료를 받지 못했어요. 같은 글을 다시 붙여 넣어 주세요(자료 없이 설치하려면 앱 폴더의 qc-move 자료 파일을 지우고 끝에 -NoData)" }
     Step-End 3 "앱 받기" "✓" ("이미 있던 앱을 최신으로 맞췄어요({0})" -f $h.out)
 } else {
     if ((Test-Path -LiteralPath $Dir) -and @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue).Count) {
@@ -468,6 +528,8 @@ if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     Clear-Auth
     if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("앱을 받지 못했어요 — " + (Net-Hint "승인한 계정이 맞는지·인터넷을 확인한 뒤 같은 글을 다시 붙여 넣어 주세요")) }
     $h = Git-Out @("-C", $Dir, "rev-parse", "--short", "HEAD")
+    $dataOk = Get-MoveData; Clear-ApiAuth
+    if (-not $dataOk) { Stop-With 5 3 "앱 받기" "앱은 받았지만 옮겨 올 자료를 받지 못했어요. 같은 글을 다시 붙여 넣어 주세요(자료 없이 설치하려면 앱 폴더의 qc-move 자료 파일을 지우고 끝에 -NoData)" }
     Step-End 3 "앱 받기" "✓" ("받았어요({0})" -f $h.out)
 }
 # 토큰이 어디에도 남지 않았는지(원격 주소·설정)
@@ -482,6 +544,21 @@ if (-not (Test-Path -LiteralPath $installBat -PathType Leaf) -or -not (Test-Path
 Step-Head 4 "설치.bat" "앱 준비 도구·Python·패키지·Claude Code 설치, 계정·로그인·정기 작업·Tailscale을 차례로 해요. 설치.bat이 단계 1~10을 따로 보여 줘요." "보통 10~30분 걸려요."
 & (Join-Path $env:SystemRoot "System32\cmd.exe") /d /c $installBat
 $rc = $LASTEXITCODE
-if ($rc -ne 0) { Stop-With 6 4 "설치.bat" ("설치.bat이 오류로 끝났어요(종료 코드 {0}). 위 안내를 보고 {1} 을 다시 실행해 주세요" -f $rc, $installBat) }
+if ($rc -ne 0) { Stop-With 6 4 "설치.bat" ("설치.bat이 오류로 끝났어요(종료 코드 {0}). 위 안내대로 고친 뒤, 처음에 붙여 넣은 한 줄 명령을 다시 붙여 넣어 주세요" -f $rc) }
+# 받아 온 자료 파일(이 도우미만 쓰는 이름)에는 계정(비밀번호 해시)이 들어 있다: 가져오기가 끝났으면 이 PC에 남기지 않는다.
+# 앞선 실행에서 받아 두고 이번에 끝난 경우도 지운다
+$mvFile = Join-Path $Dir "qc-move-download.zip"
+if (Test-Path -LiteralPath $mvFile -PathType Leaf) {
+    $mk = Join-Path $Dir "data\ops\imported.json"
+    if (Test-Path -LiteralPath $mk -PathType Leaf) {
+        $fresh = $false; try { $fresh = [bool]((Get-Content -LiteralPath $mk -Raw -Encoding UTF8 | ConvertFrom-Json).fresh) } catch { }
+        Remove-Item -LiteralPath $mvFile -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $mvFile) { Say ("  ⚠ 받아 온 자료 파일을 지우지 못했어요. 직접 지워 주세요: " + $mvFile) }
+        elseif ($fresh) { Say "  받아 온 자료 파일은 쓰지 않기로 해서 지웠어요" }
+        else { Say "  받아 온 자료 파일은 가져온 뒤 지웠어요" }
+    } else {
+        Say ("  ⚠ 받아 온 자료 파일을 가져오지 않아 그대로 남아 있어요(계정 정보가 들어 있어요). 쓰지 않을 거면 지워 주세요: " + $mvFile)
+    }
+}
 Step-End 4 "설치.bat" "✓" "끝났어요(설치.bat의 결과 표를 확인해 주세요)"
 Finish 0
