@@ -26,6 +26,7 @@ param(
     [string]$OutDir = "",
     [switch]$SkipDiagnose,
     [switch]$AllowAdmin,
+    [switch]$Update,
     [switch]$DryRun
 )
 
@@ -482,6 +483,31 @@ function Net-Hint([string]$plain) {
 function Norm-Url([string]$u) { return ($u.Trim().TrimEnd('/') -replace '\.git$', '').ToLowerInvariant() }
 
 $installBat = Join-Path $Dir "설치.bat"
+if ($Update) {
+    # 이미 설치된 앱에 새 판만 올린다(끝에 -Update): 같은 기기 승인으로 새 판을 받아 운영 도구의 판 바꾸기에 넘긴다
+    # (자료 백업 → 새 판을 따로 켜서 확인 → 교체, 안 켜지면 지금 판 그대로). 자료·계정·설정은 건드리지 않는다
+    $opsBat = Join-Path $Dir "scripts\ops\qcops.bat"
+    if (-not (Test-Path -LiteralPath (Join-Path $Dir ".git")) -or -not (Test-Path -LiteralPath $opsBat -PathType Leaf)) {
+        Stop-With 5 3 "앱 받기" "이 PC에 설치된 앱을 찾지 못했어요. 처음 설치라면 끝의 -Update를 빼고 실행해 주세요"
+    }
+    $r = Git-Out @("-C", $Dir, "remote", "get-url", "origin")
+    if ($r.code -ne 0 -or ((Norm-Url $r.out) -notmatch '^https://github\.com/[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}$')) { Stop-With 5 3 "앱 받기" "설치된 앱이 어디서 받은 것인지 알 수 없어요. 담당자에게 알려 주세요" }
+    $script:RepoUrl = $r.out
+    Get-Auth
+    $rc = Git-Net @("-C", $Dir, "fetch", "--no-tags", "origin", $Branch)
+    Clear-Auth; Clear-ApiAuth
+    if ($rc -ne 0) { Stop-With 5 3 "앱 받기" ("새 판을 받지 못했어요 — " + (Net-Hint "승인한 계정이 맞는지·인터넷을 확인해 주세요")) }
+    $n = Git-Out @("-C", $Dir, "rev-parse", "FETCH_HEAD")
+    if ($n.code -ne 0 -or $n.out -notmatch '^[0-9a-f]{40}$') { Stop-With 5 3 "앱 받기" "받은 새 판을 확인하지 못했어요. 같은 글을 다시 붙여 넣어 주세요" }
+    [void](Git-Out @("-C", $Dir, "update-ref", "refs/qcops/patch", $n.out))   # 받은 판이 저장소 정리로 사라지지 않게 이름을 붙여 둔다
+    Step-End 3 "앱 받기" "✓" ("새 판을 받았어요({0})" -f $n.out.Substring(0, 7))
+    Step-Head 4 "판 바꾸기" "자료를 백업하고 새 판을 따로 켜서 확인한 뒤 바꿔요(안 켜지면 지금 판 그대로 둬요)." "1~3분 걸려요."
+    & cmd.exe /c ('"{0}" update {1}' -f $opsBat, $n.out)
+    $uc = $LASTEXITCODE
+    if ($uc -ne 0) { Stop-With 6 4 "판 바꾸기" ("판을 바꾸지 못했어요(코드 {0}). 위에 나온 글을 담당자에게 알려 주세요" -f $uc) }
+    Step-End 4 "판 바꾸기" "✓" "새 판으로 바꿨어요. 브라우저에서 Ctrl+F5를 눌러 새로 읽어 주세요"
+    Finish 0
+}
 if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
     # 다시 돌리는 경우: 같은 저장소·같은 판·고친 파일 없음·앱 꺼짐일 때만 빨리 감기
     $r = Git-Out @("-C", $Dir, "remote", "get-url", "origin")

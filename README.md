@@ -123,6 +123,23 @@ C:\QC\scripts\ops\qcops.bat tailscale
 - 앱 관리자: 앱 왼쪽 메뉴의 **사용 안내**와 **도우미**를 열어 보세요. 앱을 돌보고 고치는 방법이 거기에 있어요.
 - `C:\QC` 폴더의 `상태.bat`을 더블클릭하면 앱·백업·정기 작업 상태를 한눈에 볼 수 있어요.
 
+## 이미 설치한 PC에 새 판 올리기
+
+설치를 마친 PC에 설치 담당자가 고친 새 판만 올릴 때 써요. 자료와 계정, 설정은 그대로 두고 앱만 바꿔요.
+
+1. 시작 메뉴에서 **Windows PowerShell**을 그냥 클릭해서 여세요.
+2. 아래 상자의 글을 복사해 붙여 넣고 `Enter`를 누르세요.
+
+```powershell
+$d="$env:TEMP\qcsetup"; New-Item -ItemType Directory -Force $d | Out-Null; [Net.ServicePointManager]::SecurityProtocol='Tls12'; $b='https://raw.githubusercontent.com/hminnnnnn/qc-setup/main'; 'bootstrap.ps1','diagnose.ps1' | ForEach-Object { Invoke-WebRequest -UseBasicParsing "$b/$_" -OutFile "$d\$_" }; powershell -NoProfile -ExecutionPolicy Bypass -File "$d\bootstrap.ps1" -Update
+```
+
+3. 화면에 코드(`ABCD-1234` 모양)가 나오면 설치 담당자가 2단계처럼 승인해요.
+4. `[4/4] 판 바꾸기`가 자료를 백업하고, 새 판을 따로 켜서 확인한 뒤 바꿔요. 1~3분 걸리고 앱이 잠깐 꺼졌다 켜져요. 새 판이 켜지지 않으면 지금 판 그대로 둬요.
+5. `✓ 새 판으로 바꿨어요`가 나오면 브라우저에서 `Ctrl`+`F5`를 눌러 새로 읽으세요.
+
+이 PC에서 개선 봇으로 직접 고친 내용이 있으면 새 판에는 들어 있지 않아 빠져요. 그런 뒤에는 이 명령을 쓰지 말고 담당자와 먼저 상의하세요.
+
 ## 막혔을 때
 
 | 증상 | 이렇게 하세요 |
