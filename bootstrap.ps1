@@ -505,7 +505,11 @@ if ($Update) {
     & cmd.exe /c ('"{0}" update {1}' -f $opsBat, $n.out)
     $uc = $LASTEXITCODE
     if ($uc -ne 0) { Stop-With 6 4 "판 바꾸기" ("판을 바꾸지 못했어요(코드 {0}). 위에 나온 글을 담당자에게 알려 주세요" -f $uc) }
-    Step-End 4 "판 바꾸기" "✓" "새 판으로 바꿨어요. 브라우저에서 Ctrl+F5를 눌러 새로 읽어 주세요"
+    # 운영 도구(켜기·백업·점검·개선 봇)와 바탕 폴더 실행 파일은 판 폴더가 아니라 앱 폴더 맨 위의 사본으로 돈다 → 그것도 새 판으로 맞춘다.
+    # 자료·판·백업 폴더는 저장소에 들어 있지 않아 건드리지 않는다
+    $rs = Git-Out @("-C", $Dir, "reset", "--hard", $n.out)
+    if ($rs.code -ne 0) { Stop-With 6 4 "판 바꾸기" "앱은 새 판으로 바꿨지만 운영 도구(개선 봇·점검)는 새 판으로 맞추지 못했어요. 같은 글을 다시 붙여 넣어 주세요" }
+    Step-End 4 "판 바꾸기" "✓" "앱과 운영 도구를 새 판으로 바꿨어요. 브라우저에서 Ctrl+F5를 눌러 새로 읽어 주세요"
     Finish 0
 }
 if (Test-Path -LiteralPath (Join-Path $Dir ".git")) {
